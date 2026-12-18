@@ -236,13 +236,30 @@ def get_p95_latency_ms(app_label: str, logger: logging.Logger) -> float:
     return 0.0 if val is None else val
 
 
+def get_mature_pod_names(active_pods: list, min_age_seconds: int = MIN_POD_AGE_SECONDS) -> set[str]:
+    """Return names of active Pods that have been running at least min_age_seconds."""
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    mature_names: set[str] = set()
+    for p in active_pods:
+        start_time = getattr(p.status, "start_time", None)
+        if start_time is not None:
+            if start_time.tzinfo is None:
+                start_time = start_time.replace(tzinfo=datetime.timezone.utc)
+            if (now_utc - start_time).total_seconds() < min_age_seconds:
+                continue
+        mature_names.add(p.metadata.name)
+    return mature_names
+
+
 def get_cpu_throttle_by_pod(
     namespace: str,
     app_label: str,
     active_pod_names: set[str],
     logger: logging.Logger,
 ) -> dict[str, float]:
-    """Query per-Pod 1-minute cgroup CFS CPU throttling ratios for active Pods."""
+    """Query per-Pod 1-minute cgroup CFS CPU throttling ratios for active mature Pods."""
+    if not active_pod_names:
+        return {}
     selector = f'namespace="{namespace}", pod=~"{app_label}-.*", container="{app_label}"'
     promql = (
         f"max by (pod) (rate(container_cpu_cfs_throttled_periods_total{{{selector}}}[1m]) "
@@ -285,16 +302,7 @@ def predict_memory_oom_by_pod(
     if not limit_bytes:
         return []
 
-    now_utc = datetime.datetime.now(datetime.timezone.utc)
-    active_names = set()
-    for p in active_pods:
-        start_time = getattr(p.status, "start_time", None)
-        if start_time is not None:
-            if start_time.tzinfo is None:
-                start_time = start_time.replace(tzinfo=datetime.timezone.utc)
-            if (now_utc - start_time).total_seconds() < MIN_POD_AGE_SECONDS:
-                continue
-        active_names.add(p.metadata.name)
+    active_names = get_mature_pod_names(active_pods)
     if not active_names:
         return []
 
@@ -708,7 +716,6 @@ def monitor_healing_policy(
         return
 
     active_pods = get_active_pods(namespace, target_deploy, logger=logger)
-    active_pod_names = {p.metadata.name for p in active_pods}
     active_count = len(active_pods)
     desired_replicas = get_deployment_replica_count(namespace, target_deploy, logger=logger)
 
@@ -803,7 +810,8 @@ def monitor_healing_policy(
     # 3. Telemetry SLI checks
     error_rate = get_5xx_error_rate(target_deploy, logger)
     p95_ms = get_p95_latency_ms(target_deploy, logger)
-    cpu_by_pod = get_cpu_throttle_by_pod(namespace, target_deploy, active_pod_names, logger)
+    mature_pod_names = get_mature_pod_names(active_pods)
+    cpu_by_pod = get_cpu_throttle_by_pod(namespace, target_deploy, mature_pod_names, logger)
     max_cpu_throttle = max(cpu_by_pod.values(), default=0.0)
 
     logger.info(
