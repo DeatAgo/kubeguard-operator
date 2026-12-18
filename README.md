@@ -83,7 +83,7 @@ minikube image load demo-app:v1
 
 # 3. Install kube-prometheus-stack (release name `kps` in namespace `monitoring`)
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
-helm upgrade --install kps prometheus-community/kube-prometheus-stack -n monitoring --create-namespace
+helm upgrade --install kps prometheus-community/kube-prometheus-stack -n monitoring --create-namespace --wait --timeout 5m
 
 # 4. Deploy CRD, target app (Service type: LoadBalancer), operator, and policy
 kubectl apply -f manifests/crd-healingpolicy.yaml
