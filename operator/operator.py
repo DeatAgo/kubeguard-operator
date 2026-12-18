@@ -12,6 +12,7 @@ import requests
 # Cluster-level configuration
 PROMETHEUS_URL = os.getenv("PROMETHEUS_URL", "http://localhost:9090")
 OOM_HORIZON_SECONDS = int(os.getenv("OOM_HORIZON_SECONDS", "120"))
+MIN_POD_AGE_SECONDS = int(os.getenv("MIN_POD_AGE_SECONDS", "90"))
 FORENSICS_DIR = os.getenv("FORENSICS_DIR", "forensics")
 
 CRD_GROUP = "kubeguard.io"
@@ -284,7 +285,19 @@ def predict_memory_oom_by_pod(
     if not limit_bytes:
         return []
 
-    active_names = {p.metadata.name for p in active_pods}
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    active_names = set()
+    for p in active_pods:
+        start_time = getattr(p.status, "start_time", None)
+        if start_time is not None:
+            if start_time.tzinfo is None:
+                start_time = start_time.replace(tzinfo=datetime.timezone.utc)
+            if (now_utc - start_time).total_seconds() < MIN_POD_AGE_SECONDS:
+                continue
+        active_names.add(p.metadata.name)
+    if not active_names:
+        return []
+
     selector = f'namespace="{namespace}", pod=~"{app_label}-.*", container="{app_label}"'
     current_promql = f"max by (pod) (container_memory_working_set_bytes{{{selector}}})"
     predict_promql = (
@@ -311,8 +324,8 @@ def predict_memory_oom_by_pod(
         if pred_bytes is None:
             continue
         curr_bytes = current_map[pod_name]
-        # Ignore cold-start memory ramps until usage reaches at least 50% of the limit
-        if curr_bytes < (limit_bytes * 0.5):
+        # Ignore cold-start memory ramps until usage reaches at least 70% of the limit
+        if curr_bytes < (limit_bytes * 0.7):
             continue
         if pred_bytes > curr_bytes and pred_bytes >= threshold_bytes:
             at_risk.append((

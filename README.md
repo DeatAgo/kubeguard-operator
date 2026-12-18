@@ -23,7 +23,7 @@ flowchart LR
 - **CRD-driven control loop (`HealingPolicy`):** Reconciles every 15s (`@kopf.timer`) using configurable SLI thresholds, resource budgets, replica limits, cooldowns, and restart caps.
 - **Multi-signal telemetry (reactive + proactive):**
   - Reactive container state checks for `CrashLoopBackOff` and `OOMKilled` (via `last_state.terminated`, which persists after kubelet restarts the killed container).
-  - Proactive OOM forecasting via PromQL `predict_linear` on `container_memory_working_set_bytes` (filtered to live Pods, finite floats, and gated by a 50% cold-start memory guard).
+  - Proactive OOM forecasting via PromQL `predict_linear` on `container_memory_working_set_bytes` (filtered to live Pods aged at least `90s`, finite floats, and gated by a `70%` cold-start memory guard).
   - Fleet-wide `5xx` error rate and `p95` latency histogram on `/api/work`.
   - Per-Pod cgroup CPU CFS throttling ratios.
 - **4-tier remediation ladder:** Prefers non-disruptive fixes (`scale_out`, bounded CPU/memory bumps) before single-Pod eviction or fleet-wide rollout restarts.
@@ -50,6 +50,7 @@ Checks execute in priority order; at most one action runs per 15s tick before en
 | :--- | :--- | :--- |
 | Prometheus endpoint | `http://localhost:9090` (in-cluster: `kps-kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090`) | `PROMETHEUS_URL` |
 | OOM prediction horizon | `120` s | `OOM_HORIZON_SECONDS` |
+| Minimum Pod age for OOM prediction | `90` s | `MIN_POD_AGE_SECONDS` |
 | Forensics directory | `forensics` (in-cluster: `/app/forensics`) | `FORENSICS_DIR` |
 | Memory / CPU budgets | `256Mi` (`+64Mi`) / `400m` (`+100m`) | `memoryBudgetLimit` / `cpuBudgetLimit` |
 | Max replicas | `3` | `maxReplicas` |
@@ -125,10 +126,12 @@ Trigger faults against `http://127.0.0.1:8000`:
 ./loadtest/loadgen -url http://127.0.0.1:8000 -chaos cpu -enable=false
 
 # 5xx storm -> Tier3 rollout_restart and CircuitBroken
-./loadtest/loadgen -url http://127.0.0.1:8000 -chaos error -enable=true
+# Note: force_error_mode is in-memory per Pod, so hit all replicas behind the LoadBalancer:
+for pod in $(kubectl get pods -l app=demo-app -o name); do
+  kubectl exec "$pod" -- python3 -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/chaos/error?enable=true', method='POST')).read().decode())"
+done
 ./loadtest/loadgen -url http://127.0.0.1:8000 -rps 10 -workers 5 -duration 25s
 kubectl wait --for=condition=CircuitOpen=True hp/demo-app-policy --timeout=60s
-./loadtest/loadgen -url http://127.0.0.1:8000 -chaos error -enable=false
 ```
 
 Inspect live policy state and in-cluster forensic logs:
@@ -136,6 +139,9 @@ Inspect live policy state and in-cluster forensic logs:
 ```bash
 kubectl get hp demo-app-policy -o yaml
 kubectl exec deployment/kubeguard-operator -n default -- ls -lt /app/forensics
+
+# View the latest forensic snapshot directly
+kubectl exec deployment/kubeguard-operator -n default -- sh -c 'cat "$(ls -t /app/forensics/*.log | head -n 1)"'
 ```
 
 ## Verified Output & Cold-Start Lesson Learned
@@ -183,7 +189,7 @@ conditions:
     type: CircuitOpen
 ```
 
-**Bug caught during verification:** Notice actions 3 and 4 above fired when newly started Pods ramped from `0 -> ~33MB` during startup, giving `predict_linear(...[1m], 120)` a steep false-positive slope. A cold-start guard was added inside `predict_memory_oom_by_pod()` to skip predictions until working-set memory reaches at least `50%` of the container limit (`if curr_bytes < (limit_bytes * 0.5): continue`), covered by `test_predict_memory_oom_ignores_cold_start_and_stale_pods`.
+**Bug caught during verification:** Notice actions 3 and 4 above fired when newly started Pods ramped from `0 -> ~33MB` (and later `~64MB` on a `128Mi` limit) during startup, giving `predict_linear(...[1m], 120)` a steep false-positive slope. A cold-start guard (`if curr_bytes < (limit_bytes * 0.7): continue`) and a minimum Pod age guard (`MIN_POD_AGE_SECONDS = 90`) were added inside `predict_memory_oom_by_pod()`, covered by `test_predict_memory_oom_ignores_cold_start_and_stale_pods`.
 
 ## Resetting Between Runs
 
@@ -202,7 +208,7 @@ pip install -r operator/requirements.txt pytest
 pytest -v tests/test_operator.py
 ```
 
-Tests cover finite-float parsing, `lastTransitionTime` preservation, stale-Pod filtering, the 50% cold-start OOM guard, retry/backoff behavior (`429`/`503` vs `403`), cooldown gating, `OOMKilled` detection via `last_state.terminated`, CPU budget capping, and `Tier1a` / `Tier2` / `Tier3` + circuit-breaker routing.
+Tests cover finite-float parsing, `lastTransitionTime` preservation, stale-Pod filtering, the 70% cold-start and 90s Pod-age OOM guards, retry/backoff behavior (`429`/`503` vs `403`), cooldown gating, `OOMKilled` detection via `last_state.terminated`, CPU budget capping, and `Tier1a` / `Tier2` / `Tier3` + circuit-breaker routing.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs on pushes and PRs to `main`:
 - **`python-tests` (Python 3.12):** `py_compile` + `pytest -v tests/test_operator.py`

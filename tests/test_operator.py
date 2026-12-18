@@ -93,7 +93,7 @@ def test_predict_memory_oom_flags_real_leak():
     def fake_vector(promql, logger):
         if "predict_linear" in promql:
             return [{"metric": {"pod": "demo-app-leak"}, "value": [0, str(limit_bytes * 1.05)]}]
-        return [{"metric": {"pod": "demo-app-leak"}, "value": [0, str(limit_bytes * 0.65)]}]
+        return [{"metric": {"pod": "demo-app-leak"}, "value": [0, str(limit_bytes * 0.75)]}]
 
     with patch.object(op, "query_prometheus_vector", side_effect=fake_vector):
         at_risk = op.predict_memory_oom_by_pod("default", "demo-app", active_pods, 0.9, LOGGER)

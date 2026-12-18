@@ -60,7 +60,15 @@ func triggerChaos(client *http.Client, baseURL, mode string, mb, ms int, enable 
 		os.Exit(1)
 	}
 
-	resp, err := client.Post(endpoint, "application/json", nil)
+	req, err := http.NewRequest(http.MethodPost, endpoint, nil)
+	if err != nil {
+		fmt.Printf("Failed to build chaos request: %v\n", err)
+		os.Exit(1)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Close = true // Do not reuse TCP socket across pods behind a LoadBalancer
+
+	resp, err := client.Do(req)
 	if err != nil {
 		fmt.Printf("Chaos request failed: %v\n", err)
 		os.Exit(1)
