@@ -45,8 +45,14 @@ if ! helm status "$HELM_RELEASE" -n "$MON_NAMESPACE" >/dev/null 2>&1; then
   helm repo update prometheus-community
   helm upgrade --install "$HELM_RELEASE" prometheus-community/kube-prometheus-stack \
     --namespace "$MON_NAMESPACE" \
-    --create-namespace
+    --create-namespace \
+    --wait \
+    --timeout 5m
 fi
+until kubectl get pod -l app.kubernetes.io/name=prometheus -n "$MON_NAMESPACE" --no-headers 2>/dev/null | grep -q .; do
+  echo "      Waiting for Prometheus pod to be created..."
+  sleep 3
+done
 kubectl wait --for=condition=ready pod \
   -l app.kubernetes.io/name=prometheus \
   -n "$MON_NAMESPACE" \
@@ -83,6 +89,6 @@ To expose demo-app on 127.0.0.1:8000 (leave open in its own terminal):
   minikube tunnel
 
 Then in another terminal, trigger chaos:
-  ./loadtest/loadgen -url http://127.0.0.1:8000 -chaos latency -ms 350 -enable=true
+  ./loadtest/loadgen -url http://127.0.0.1:8000 -chaos latency -ms 350
   ./loadtest/loadgen -url http://127.0.0.1:8000 -rps 10 -workers 5 -duration 25s
 EOF

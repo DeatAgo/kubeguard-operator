@@ -116,9 +116,9 @@ Trigger faults against `http://127.0.0.1:8000`:
 
 ```bash
 # Latency spike -> Tier1a scale_out (and Tier1b CPU bump once maxReplicas is reached)
-./loadtest/loadgen -url http://127.0.0.1:8000 -chaos latency -ms 350 -enable=true
+./loadtest/loadgen -url http://127.0.0.1:8000 -chaos latency -ms 350
 ./loadtest/loadgen -url http://127.0.0.1:8000 -rps 10 -workers 5 -duration 25s
-./loadtest/loadgen -url http://127.0.0.1:8000 -chaos latency -enable=false
+./loadtest/loadgen -url http://127.0.0.1:8000 -chaos latency -ms 0
 
 # CPU CFS throttling -> Tier1b patch_cpu_limit / Tier2 evict_pod
 ./loadtest/loadgen -url http://127.0.0.1:8000 -chaos cpu -enable=true
