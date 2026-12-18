@@ -115,23 +115,43 @@ kubectl get svc demo-app -n default
 
 Trigger faults against `http://127.0.0.1:8000`:
 
+> **Note:** Chaos flags (`latency`, `cpu`, `error`) are stored in-memory per Pod. A single `loadgen -chaos` call through the `LoadBalancer` Service only hits **one** replica, which is useful for simulating a single noisy Pod. To reliably poison or clear **all** replicas, loop over the Pods with `kubectl exec`.
+
 ```bash
-# Latency spike -> Tier1a scale_out (and Tier1b CPU bump once maxReplicas is reached)
+# Single-Pod chaos (hits one replica behind the LoadBalancer)
 ./loadtest/loadgen -url http://127.0.0.1:8000 -chaos latency -ms 350
-./loadtest/loadgen -url http://127.0.0.1:8000 -rps 10 -workers 5 -duration 25s
-./loadtest/loadgen -url http://127.0.0.1:8000 -chaos latency -ms 0
-
-# CPU CFS throttling -> Tier1b patch_cpu_limit / Tier2 evict_pod
 ./loadtest/loadgen -url http://127.0.0.1:8000 -chaos cpu -enable=true
-./loadtest/loadgen -url http://127.0.0.1:8000 -chaos cpu -enable=false
+./loadtest/loadgen -url http://127.0.0.1:8000 -chaos error -enable=true
 
-# 5xx storm -> Tier3 rollout_restart and CircuitBroken
-# Note: force_error_mode is in-memory per Pod, so hit all replicas behind the LoadBalancer:
+# All-Pod latency spike -> Tier1a scale_out (and Tier1b CPU bump once maxReplicas is reached)
+for pod in $(kubectl get pods -l app=demo-app -o name); do
+  kubectl exec "$pod" -- python3 -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/chaos/latency?ms=350', method='POST')).read().decode())"
+done
+./loadtest/loadgen -url http://127.0.0.1:8000 -rps 10 -workers 5 -duration 25s
+# Clear latency on all Pods
+for pod in $(kubectl get pods -l app=demo-app -o name); do
+  kubectl exec "$pod" -- python3 -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/chaos/latency?ms=0', method='POST')).read().decode())"
+done
+
+# All-Pod CPU CFS throttling -> Tier1b patch_cpu_limit / Tier2 evict_pod
+for pod in $(kubectl get pods -l app=demo-app -o name); do
+  kubectl exec "$pod" -- python3 -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/chaos/cpu?enable=true', method='POST')).read().decode())"
+done
+# Clear CPU chaos on all Pods
+for pod in $(kubectl get pods -l app=demo-app -o name); do
+  kubectl exec "$pod" -- python3 -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/chaos/cpu?enable=false', method='POST')).read().decode())"
+done
+
+# All-Pod 5xx storm -> Tier3 rollout_restart and CircuitBroken
 for pod in $(kubectl get pods -l app=demo-app -o name); do
   kubectl exec "$pod" -- python3 -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/chaos/error?enable=true', method='POST')).read().decode())"
 done
 ./loadtest/loadgen -url http://127.0.0.1:8000 -rps 10 -workers 5 -duration 25s
 kubectl wait --for=condition=CircuitOpen=True hp/demo-app-policy --timeout=60s
+# Clear error mode on all Pods (Tier3 rollout_restart also replaces them cleanly)
+for pod in $(kubectl get pods -l app=demo-app -o name); do
+  kubectl exec "$pod" -- python3 -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/chaos/error?enable=false', method='POST')).read().decode())"
+done
 ```
 
 Inspect live policy state and in-cluster forensic logs:
