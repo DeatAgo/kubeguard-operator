@@ -1,0 +1,112 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubeguard-operator
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubeguard-operator-role
+  namespace: default
+rules:
+  - apiGroups: ["kubeguard.io"]
+    resources: ["healingpolicies"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: ["kubeguard.io"]
+    resources: ["healingpolicies/status"]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "deployments/scale"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list", "watch", "create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubeguard-operator-binding
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kubeguard-operator-role
+subjects:
+  - kind: ServiceAccount
+    name: kubeguard-operator
+    namespace: default
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kubeguard-operator
+  namespace: default
+  labels:
+    app: kubeguard-operator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kubeguard-operator
+  template:
+    metadata:
+      labels:
+        app: kubeguard-operator
+    spec:
+      serviceAccountName: kubeguard-operator
+      containers:
+        - name: operator
+          image: kubeguard-operator:v1
+          imagePullPolicy: Never
+          env:
+            - name: PROMETHEUS_URL
+              value: "http://kps-kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090"
+            - name: OOM_HORIZON_SECONDS
+              value: "120"
+            - name: FORENSICS_DIR
+              value: "/app/forensics"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 192Mi
+          volumeMounts:
+            - name: forensics
+              mountPath: /app/forensics
+      volumes:
+        - name: forensics
+          emptyDir: {}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeguard-operator-cluster-read
+rules:
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeguard-operator-cluster-read-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubeguard-operator-cluster-read
+subjects:
+  - kind: ServiceAccount
+    name: kubeguard-operator
+    namespace: default

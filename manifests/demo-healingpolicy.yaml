@@ -1,0 +1,16 @@
+apiVersion: kubeguard.io/v1alpha1
+kind: HealingPolicy
+metadata:
+  name: demo-app-policy
+  namespace: default
+spec:
+  targetDeployment: demo-app
+  memoryThresholdPercent: 90
+  errorRateThreshold: 0.20
+  p95LatencyThresholdMs: 200
+  cpuThrottleThreshold: 0.25
+  memoryBudgetLimit: 256Mi
+  cpuBudgetLimit: 400m
+  maxReplicas: 3
+  cooldownSeconds: 60
+  maxRestartsPerHour: 2

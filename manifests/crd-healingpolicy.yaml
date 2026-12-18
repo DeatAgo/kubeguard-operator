@@ -1,0 +1,77 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: healingpolicies.kubeguard.io
+spec:
+  group: kubeguard.io
+  names:
+    kind: HealingPolicy
+    listKind: HealingPolicyList
+    plural: healingpolicies
+    singular: healingpolicy
+    shortNames:
+      - hp
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Target
+          type: string
+          jsonPath: .spec.targetDeployment
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Restarts
+          type: integer
+          jsonPath: .status.remediationCount
+        - name: Last Action
+          type: string
+          jsonPath: .status.lastAction
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - targetDeployment
+              properties:
+                targetDeployment:
+                  type: string
+                memoryThresholdPercent:
+                  type: integer
+                  default: 90
+                errorRateThreshold:
+                  type: number
+                  default: 0.20
+                p95LatencyThresholdMs:
+                  type: number
+                  default: 200.0
+                cpuThrottleThreshold:
+                  type: number
+                  default: 0.25
+                memoryBudgetLimit:
+                  type: string
+                  default: 256Mi
+                cpuBudgetLimit:
+                  type: string
+                  default: 400m
+                maxReplicas:
+                  type: integer
+                  default: 3
+                cooldownSeconds:
+                  type: integer
+                  default: 60
+                maxRestartsPerHour:
+                  type: integer
+                  default: 2
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true

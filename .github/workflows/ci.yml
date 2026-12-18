@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          pip install -r operator/requirements.txt
+          pip install pytest
+      - name: Syntax check
+        run: python -m py_compile operator/operator.py
+      - name: Run unit tests
+        run: pytest -v tests/test_operator.py
+
+  go-loadgen-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+      - name: Build loadgen
+        working-directory: loadtest
+        run: go build ./...
