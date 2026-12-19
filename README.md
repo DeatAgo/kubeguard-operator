@@ -2,7 +2,7 @@
 
 A CRD-driven, closed-loop Kubernetes self-healing operator built with Python (`kopf`), Prometheus telemetry, least-privilege RBAC, and a Go-based chaos/load generator (`loadgen`).
 
-KubeGuard monitors target Deployments via a `HealingPolicy` (`kubeguard.io/v1alpha1`) custom resource, captures pre-remediation forensic snapshots (Pod events + tail logs), escalates through a 4-tier remediation ladder, exposes standard `status.conditions`, and stops flapping with a persistent rolling 1-hour circuit breaker.
+KubeGuard monitors target Deployments via a `HealingPolicy` (`kubeguard.io/v1alpha1`) custom resource, captures forensic snapshots (Pod events + tail logs) on disruptive and memory-remediation paths, escalates through a 4-tier remediation ladder, exposes standard `status.conditions`, and stops flapping with a persistent rolling 1-hour circuit breaker.
 
 ## Architecture
 
@@ -13,7 +13,7 @@ flowchart LR
     HP["HealingPolicy CRD<br/>(kubeguard.io/v1alpha1)"] --> OP["kubeguard-operator<br/>(in-cluster, kopf)"]
     PROM -->|"Cluster DNS PromQL"| OP
     OP -->|"Tail logs & events"| FOR["/app/forensics<br/>(emptyDir)"]
-    OP -->|"Tier 1a/1b/2/3 actions"| K8S["Kubernetes API<br/>(retry + backoff)"]
+    OP -->|"Tier1a/1b/2/3 actions"| K8S["Kubernetes API<br/>(retry + backoff)"]
     K8S --> APP
     OP -->|"conditions, actionHistory,<br/>circuit breaker"| HP
 ```
@@ -23,9 +23,9 @@ flowchart LR
 - **CRD-driven control loop (`HealingPolicy`):** Reconciles every 15s (`@kopf.timer`) using configurable SLI thresholds, resource budgets, replica limits, cooldowns, and restart caps.
 - **Multi-signal telemetry (reactive + proactive):**
   - Reactive container state checks for `CrashLoopBackOff` and `OOMKilled` (via `last_state.terminated`, which persists after kubelet restarts the killed container).
-  - Proactive OOM forecasting via PromQL `predict_linear` on `container_memory_working_set_bytes` (filtered to live Pods aged at least `90s`, finite floats, and gated by a `70%` cold-start memory guard).
+  - Proactive OOM forecasting via PromQL `predict_linear` on `container_memory_working_set_bytes` (filtered to live Pods aged at least `90s` via `get_mature_pod_names()`, finite floats, and gated by a `70%` cold-start memory guard).
   - Fleet-wide `5xx` error rate and `p95` latency histogram on `/api/work`.
-  - Per-Pod cgroup CPU CFS throttling ratios.
+  - Per-Pod cgroup CPU CFS throttling ratios (filtered to live Pods aged at least `90s` via `get_mature_pod_names()`).
 - **4-tier remediation ladder:** Prefers non-disruptive fixes (`scale_out`, bounded CPU/memory bumps) before single-Pod eviction or fleet-wide rollout restarts.
 - **Persistent circuit breaker & cooldown:** Separates `lastActionTimestamp` (applies `cooldownSeconds` across all tiers) from `remediationTimestamps` (counts only disruptive `Tier2`/`Tier3` actions against `maxRestartsPerHour`).
 - **Standard observability:** Writes `Ready` and `CircuitOpen` `status.conditions` (preserving `lastTransitionTime`) plus a rolling 10-entry `actionHistory`.
@@ -38,23 +38,23 @@ Checks execute in priority order; at most one action runs per 15s tick before en
 
 | Tier & Action | Disruptive (Counts Toward Breaker)? | Trigger Conditions |
 | :--- | :--- | :--- |
-| **`Tier1a: scale_out`** | No | High `p95` latency; multiple Pods CPU-throttled; single-Pod throttle fallback after CPU budget is maxed |
+| **`Tier1a: scale_out`** | No | High `p95` latency; multiple Pods CPU-throttled (`desired_replicas < max_replicas`); single-Pod throttle fallback after CPU budget is maxed (when `active_count == 1`) |
 | **`Tier1b: patch_cpu_limit`** | No | CPU CFS throttling (`+100m` up to `cpuBudgetLimit`); high `p95` latency after `maxReplicas` is reached |
 | **`Tier1b: patch_memory_limit`** | No | `OOMKilled` (exit 137); fleet-wide or single-replica proactive OOM (`+64Mi` up to `memoryBudgetLimit`) |
-| **`Tier2: evict_pod`** | Yes | Single-Pod proactive OOM; `CrashLoopBackOff` / `OOMKilled` (budget maxed); single-Pod CPU throttle (budget maxed) — guarded by `active_count > 1` |
-| **`Tier3: rollout_restart`** | Yes | Fleet-wide `5xx` error storm; fallback when replica headroom and resource budgets are exhausted |
+| **`Tier2: evict_pod`** | Yes | Single-Pod proactive OOM; `CrashLoopBackOff` (skips memory patch); `OOMKilled` or fleet-wide proactive OOM (memory budget maxed); single-Pod CPU throttle (CPU budget maxed) — guarded by `active_count > 1` |
+| **`Tier3: rollout_restart`** | Yes | Fleet-wide `5xx` error storm; single-replica (`active_count == 1`) `CrashLoopBackOff`, `OOMKilled`, or proactive OOM (after memory budget is maxed for OOM paths); fallback when replica headroom and resource budgets are exhausted |
 
 ### Default Policy Parameters (in `operator/operator.py`)
 
 | Setting | Default | Environment Variable / Spec Field |
 | :--- | :--- | :--- |
-| Prometheus endpoint | `http://localhost:9090` (in-cluster: `kps-kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090`) | `PROMETHEUS_URL` |
+| Prometheus endpoint | `http://localhost:9090` (in-cluster: `http://kps-kube-prometheus-stack-prometheus.monitoring.svc.cluster.local:9090`) | `PROMETHEUS_URL` |
 | OOM prediction horizon | `120` s | `OOM_HORIZON_SECONDS` |
-| Minimum Pod age for OOM prediction | `90` s | `MIN_POD_AGE_SECONDS` |
+| Minimum Pod age for OOM prediction and CPU throttling | `90` s | `MIN_POD_AGE_SECONDS` |
 | Forensics directory | `forensics` (in-cluster: `/app/forensics`) | `FORENSICS_DIR` |
 | Memory / CPU budgets | `256Mi` (`+64Mi`) / `400m` (`+100m`) | `memoryBudgetLimit` / `cpuBudgetLimit` |
 | Max replicas | `3` | `maxReplicas` |
-| Memory / Error / `p95` / CPU thresholds | `90%` / `20%` / `200ms` / `25%` | `memoryThresholdPercent`, `errorRateThreshold`, `p95LatencyThresholdMs`, `cpuThrottleThreshold` |
+| Memory / Error / `p95` / CPU thresholds | `90` (`90%`) / `0.20` (`20%`) / `200.0` (`200ms`) / `0.25` (`25%`) | `memoryThresholdPercent`, `errorRateThreshold`, `p95LatencyThresholdMs`, `cpuThrottleThreshold` |
 | Cooldown / Breaker budget | `60s` / `2` disruptive actions per `3600s` | `cooldownSeconds` / `maxRestartsPerHour` |
 
 ## Quick Start (Minikube)
@@ -83,10 +83,12 @@ minikube image load demo-app:v1
 
 # 3. Install kube-prometheus-stack (release name `kps` in namespace `monitoring`)
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts --force-update
+helm repo update prometheus-community
 helm upgrade --install kps prometheus-community/kube-prometheus-stack -n monitoring --create-namespace --wait --timeout 5m
 
 # 4. Deploy CRD, target app (Service type: LoadBalancer), operator, and policy
 kubectl apply -f manifests/crd-healingpolicy.yaml
+kubectl wait --for=condition=Established crd/healingpolicies.kubeguard.io --timeout=60s
 kubectl apply -f manifests/demo-app.yaml
 kubectl apply -f manifests/operator.yaml
 kubectl apply -f manifests/demo-healingpolicy.yaml
@@ -115,7 +117,7 @@ kubectl get svc demo-app -n default
 
 Trigger faults against `http://127.0.0.1:8000`:
 
-> **Note:** Chaos flags (`latency`, `cpu`, `error`) are stored in-memory per Pod. A single `loadgen -chaos` call through the `LoadBalancer` Service only hits **one** replica, which is useful for simulating a single noisy Pod. To reliably poison or clear **all** replicas, loop over the Pods with `kubectl exec`.
+> **Note:** Chaos state (`memory`, `latency`, `cpu`, `error`) is stored in-memory per Pod. A single `loadgen -chaos` call through the `LoadBalancer` Service only hits **one** replica, which is useful for simulating a single noisy Pod. To reliably poison or clear **all** replicas, loop over the Pods with `kubectl exec` (`memory` has no clear endpoint and resets when the Pod is replaced).
 
 ```bash
 # Single-Pod chaos (hits one replica behind the LoadBalancer)
@@ -129,7 +131,7 @@ for pod in $(kubectl get pods -l app=demo-app -o name); do
   kubectl exec "$pod" -- python3 -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/chaos/memory?mb=30', method='POST')).read().decode())"
 done
 
-# All-Pod latency spike -> Tier1a scale_out (and Tier1b CPU bump once maxReplicas is reached)
+# All-Pod latency spike -> Tier1a scale_out (and Tier1b CPU bump once maxReplicas is reached; Tier3 fallback)
 for pod in $(kubectl get pods -l app=demo-app -o name); do
   kubectl exec "$pod" -- python3 -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/chaos/latency?ms=350', method='POST')).read().decode())"
 done
@@ -148,7 +150,7 @@ for pod in $(kubectl get pods -l app=demo-app -o name); do
   kubectl exec "$pod" -- python3 -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/chaos/cpu?enable=false', method='POST')).read().decode())"
 done
 
-# All-Pod 5xx storm -> Tier3 rollout_restart and CircuitBroken
+# All-Pod 5xx storm -> Tier3 rollout_restart (trips CircuitBroken after 2 disruptive actions within 1h)
 for pod in $(kubectl get pods -l app=demo-app -o name); do
   kubectl exec "$pod" -- python3 -c "import urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/chaos/error?enable=true', method='POST')).read().decode())"
 done
@@ -181,40 +183,40 @@ Real `HealingPolicy.status` snapshot captured during multi-tier chaos testing:
 
 ```yaml
 actionHistory:
-  - action: scale_out
-    reason: High p95 latency (487.5ms > 200ms)
-    target: deployment
-    tier: Tier1a
-    timestamp: 1.7975022474585066e+09
-  - action: patch_cpu_limit
-    reason: High p95 latency (487.5ms > 200ms)
-    target: deployment
-    tier: Tier1b
-    timestamp: 1.7975023077346258e+09
-  - action: patch_memory_limit
-    reason: 'Proactive OOM on demo-app-6dd7c874d5-2p66x: 32.5MB -> predicted 135.6MB in 120s (limit 128MB)'
-    target: deployment
-    tier: Tier1b
-    timestamp: 1.7975023678383234e+09
-  - action: evict_pod
-    reason: 'Proactive OOM on demo-app-7f89644c9c-mm8zd: 32.7MB -> predicted 335.2MB in 120s (limit 192MB)'
-    target: demo-app-7f89644c9c-mm8zd
-    tier: Tier2
-    timestamp: 1.7975024774979184e+09
+- action: scale_out
+  reason: High p95 latency (487.5ms > 200ms)
+  target: deployment
+  tier: Tier1a
+  timestamp: 1.7975022474585066e+09
+- action: patch_cpu_limit
+  reason: High p95 latency (487.5ms > 200ms)
+  target: deployment
+  tier: Tier1b
+  timestamp: 1.7975023077346258e+09
+- action: patch_memory_limit
+  reason: 'Proactive OOM on demo-app-6dd7c874d5-2p66x: 32.5MB -> predicted 135.6MB in 120s (limit 128MB)'
+  target: deployment
+  tier: Tier1b
+  timestamp: 1.7975023678383234e+09
+- action: evict_pod
+  reason: 'Proactive OOM on demo-app-7f89644c9c-mm8zd: 32.7MB -> predicted 335.2MB in 120s (limit 192MB)'
+  target: demo-app-7f89644c9c-mm8zd
+  tier: Tier2
+  timestamp: 1.7975024774979184e+09
 conditions:
-  - lastTransitionTime: "2026-12-17T10:15:48Z"
-    message: All monitored SLIs are within HealingPolicy thresholds.
-    reason: AllSLIsHealthy
-    status: "True"
-    type: Ready
-  - lastTransitionTime: "2026-12-17T10:03:45Z"
-    message: Disruptive remediations within budget (1/2).
-    reason: WithinRestartBudget
-    status: "False"
-    type: CircuitOpen
+- lastTransitionTime: "2026-12-17T10:15:48Z"
+  message: All monitored SLIs are within HealingPolicy thresholds.
+  reason: AllSLIsHealthy
+  status: "True"
+  type: Ready
+- lastTransitionTime: "2026-12-17T10:03:45Z"
+  message: Disruptive remediations within budget (1/2).
+  reason: WithinRestartBudget
+  status: "False"
+  type: CircuitOpen
 ```
 
-**Bug caught during verification:** Notice actions 3 and 4 above fired when newly started Pods ramped from `0 -> ~33MB` (and later `~64MB` on a `128Mi` limit) during startup, giving `predict_linear(...[1m], 120)` a steep false-positive slope. A cold-start guard (`if curr_bytes < (limit_bytes * 0.7): continue`) and a minimum Pod age guard (`MIN_POD_AGE_SECONDS = 90`) were added inside `predict_memory_oom_by_pod()`, covered by `test_predict_memory_oom_ignores_cold_start_and_stale_pods`.
+**Bug caught during verification:** Notice actions 3 and 4 above fired when newly started Pods ramped from `0 -> ~33MB` (and later `~64MB` on a `128Mi` limit) during startup, giving `predict_linear(...[1m], 120)` a steep false-positive slope. A cold-start guard (`if curr_bytes < (limit_bytes * 0.7): continue`) was added inside `predict_memory_oom_by_pod()` (covered by `test_predict_memory_oom_ignores_cold_start_and_stale_pods`), and a minimum Pod age guard (`MIN_POD_AGE_SECONDS = 90`) was added via the shared `get_mature_pod_names()` helper used by both `predict_memory_oom_by_pod()` and `get_cpu_throttle_by_pod()`.
 
 ## Resetting Between Runs
 
@@ -233,7 +235,7 @@ pip install -r operator/requirements.txt pytest
 pytest -v tests/test_operator.py
 ```
 
-Tests cover finite-float parsing, `lastTransitionTime` preservation, stale-Pod filtering, the 70% cold-start and 90s Pod-age OOM guards, retry/backoff behavior (`429`/`503` vs `403`), cooldown gating, `OOMKilled` detection via `last_state.terminated`, CPU budget capping, and `Tier1a` / `Tier2` / `Tier3` + circuit-breaker routing.
+Tests cover finite-float parsing, `lastTransitionTime` preservation, stale-Pod filtering, the 70% cold-start OOM guard and leak detection, retry/backoff behavior (`429`/`503` vs `403`), cooldown gating, `OOMKilled` detection via `last_state.terminated`, CPU budget capping, and `Tier1a` / `Tier2` / `Tier3` + circuit-breaker routing.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs on pushes and PRs to `main`:
 - **`python-tests` (Python 3.12):** `py_compile` + `pytest -v tests/test_operator.py`
@@ -276,3 +278,4 @@ kubeguard-operator/
   - Operates in a single namespace (`default`).
   - No automatic scale-down or budget step-down after recovery yet.
   - In-cluster forensic snapshots live on an `emptyDir` volume (persist across container restarts, cleared if the Pod is deleted or rescheduled).
+  - Proactive OOM `Tier1b: patch_memory_limit` captures forensic snapshots immediately after patching the Deployment template rather than before, and `Tier1a` / CPU `Tier1b` / latency `Tier1b` paths do not capture snapshots.
